@@ -19,7 +19,14 @@ All notable changes to HardwareToad will be documented here.
 - Network speed assumed a fixed 2 s interval; now uses the measured interval
 - CPU voltage shows board-measured Vcore (SVI telemetry / SuperIO) instead of one core's VID; GPU load prefers driver-reported core load like GPU-Z
 
+- **Most motherboard fans read 0 RPM** on MSI 800-series boards (NCT6687D-R) — the bridge was still on LibreHardwareMonitor 0.9.4 despite v0.8.1's note; now on **0.9.6**, which reads every header (e.g. X870 Tomahawk: 1 → 5 spinning fans)
+- RAM temperature never showed — the lookup matched constant "Temperature Sensor Resolution" (0.25) before the real per-DIMM reading
+- Garbled DIMM names from bad SPD part-number bytes are cleaned up
+
 ### Changed
+- **LibreHardwareMonitor 0.9.6 + PawnIO** — WinRing0 (blocked by Windows' vulnerable-driver list) is gone; low-level sensors use the signed PawnIO driver. AMD RAM timings now read SMN through PawnIO's `AmdFamily17` module. New `/status` bridge endpoint reports admin + PawnIO state; the UI explains when PawnIO is missing
+- New sensors from 0.9.6: per-DIMM DDR5 temperatures (RAM TEMP ring/graph), GPU core voltage and VRAM temperature, NVMe power-on hours, CPU SVI3 core voltage
+- Installer bundles `vendor\PawnIO\PawnIO_setup.exe` when present and installs it silently only if the PawnIO service is missing
 - **1 Hz sampling** (HWiNFO/GPU-Z style) — LHMBridge polls on a fixed 1000 ms cadence; the app samples in a background thread so a slow bridge can never freeze the UI
 - **Raw Sensors** is now an HWiNFO-style table: Current / Minimum / Maximum / Average from every sample since launch, updated in place (scroll and selection survive), with a Reset Min/Max button and sample counter
 - Fan, motherboard and partition rows update in place instead of being rebuilt every tick

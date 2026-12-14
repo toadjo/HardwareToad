@@ -45,6 +45,7 @@ dev.bat
 - .NET SDK (to build LHMBridge from source)
 - Inno Setup 6 (optional, for installer output)
 - Administrator rights at runtime
+- [PawnIO](https://pawnio.eu) driver for CPU, motherboard and fan sensors (LibreHardwareMonitor 0.9.5+ no longer uses WinRing0); the installer can bundle it — see `vendor/PawnIO/README.md`
 
 ## Security
 

@@ -15,7 +15,7 @@
         <SkipMethod type="LHMBridge"        name="Main" />
         <SkipMethod type="StressBurner"     name="HandleCommand" />
         <SkipMethod type="RamTester"        name="HandleCommand" />
-        <SkipType   name="Ring0" />
+        <SkipType   name="AmdSmn" />
         <SkipMethod type="AmdMemoryTimings" name="Read" />
     </Assembly>
 

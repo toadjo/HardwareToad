@@ -113,6 +113,7 @@ class BridgeManager:
         self._cached_cpu_temp = None
         self._cached_mobo     = {}
         self._cached_timings  = {}
+        self._cached_status   = {}      # /status: admin + PawnIO driver state
         # uid -> [min, max, sum, count]; fed from every sample, not just the UI
         self._stats       = {}
         self._stats_since = time.time()
@@ -407,6 +408,14 @@ class BridgeManager:
             except Exception:
                 pass
 
+            if not self._cached_status and tick % 5 == 0:
+                try:
+                    st = self._get_json("/status", timeout=1)
+                    if isinstance(st, dict):
+                        self._cached_status = st
+                except Exception:
+                    pass
+
             if tick % 10 == 0:   # timings are static — every 10 s is plenty
                 try:
                     t = self._get_json("/timings", timeout=1)
@@ -607,9 +616,18 @@ class BridgeManager:
         except Exception:
             return {}
 
+    def pawnio_missing(self) -> bool:
+        """True only when the bridge positively reported PawnIO as absent."""
+        return self._cached_status.get("pawnio_installed") is False
+
     def diagnose_na(self, sensor_type, hw_hint=""):
         """Return a short reason string for why a sensor shows N/A."""
         data = self.get_data_snapshot()
+
+        if data and self.pawnio_missing() and sensor_type in ("cpu_temp", "fan"):
+            # LHM 0.9.5+ reads CPU/SuperIO sensors only through PawnIO
+            return ("PawnIO driver not installed — install it from pawnio.eu "
+                    "to enable CPU temperature and fan sensors")
 
         if not data:
             try:

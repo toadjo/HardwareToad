@@ -10,5 +10,6 @@ This folder contains the minimal checked-in third-party artifacts required to bu
 - `LibreHardwareMonitor/HidSharp.dll`
 - `LibreHardwareMonitor/BlackSharp.Core.dll`
 - Used by `LHMBridge/LHMBridge.csproj`
-- These files come from the official `LibreHardwareMonitor.NET.10.zip` release bundle.
+- `LibreHardwareMonitorLib.dll` is **0.9.6** (win-x64 build from the official `LibreHardwareMonitorLib` NuGet package); keep it in sync with the `PackageReference` version in `LHMBridge.csproj`.
+- 0.9.5+ uses the **PawnIO** driver instead of WinRing0 — see `PawnIO/README.md`.
 - The bridge needs the sidecar DLLs at runtime; stripping them breaks sensor initialization.

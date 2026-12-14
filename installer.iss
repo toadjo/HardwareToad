@@ -38,6 +38,10 @@ Source: "dist\HardwareToad\HardwareToad.exe"; DestDir: "{app}"; Flags: ignorever
 Source: "dist\HardwareToad\_internal\*"; DestDir: "{app}\_internal"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "dist\GPUStress\GPUStress.exe"; DestDir: "{app}\GPUStress"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "dist\GPUStress\shaders\*"; DestDir: "{app}\GPUStress\shaders"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+; PawnIO driver — required by LibreHardwareMonitor 0.9.5+ for CPU, motherboard
+; (SuperIO) and fan sensors. Drop the official PawnIO_setup.exe into
+; vendor\PawnIO\ before building; it is skipped if absent.
+Source: "vendor\PawnIO\PawnIO_setup.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall skipifsourcedoesntexist
 
 [Registry]
 Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers"; ValueType: string; ValueName: "{app}\{#AppExeName}"; ValueData: "RUNASADMIN"; Flags: uninsdeletevalue
@@ -48,11 +52,23 @@ Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
 Name: "{commondesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\{#AppExeName}"; Tasks: desktopicon
 
 [Run]
+Filename: "{tmp}\PawnIO_setup.exe"; Parameters: "-install -silent"; \
+  StatusMsg: "Installing PawnIO sensor driver..."; \
+  Flags: waituntilterminated runhidden; Check: NeedsPawnIO
 Filename: "{app}\{#AppExeName}"; \
   Description: "Launch {#AppName}"; \
   Flags: nowait postinstall skipifsilent shellexec;
 
 [Code]
+
+// ── PawnIO driver ─────────────────────────────────────────────
+// Install only when bundled and not already present (FanControl, LHM and
+// others ship the same driver — never reinstall over theirs).
+function NeedsPawnIO(): Boolean;
+begin
+  Result := FileExists(ExpandConstant('{tmp}\PawnIO_setup.exe')) and
+            not RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\PawnIO');
+end;
 
 // ── Admin elevation check ─────────────────────────────────────
 function InitializeSetup(): Boolean;

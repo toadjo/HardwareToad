@@ -113,6 +113,28 @@ class LHMBridge
         if (!isAdmin)
             Console.Error.WriteLine("WARNING: Not running as Administrator — ring0 sensors may be unavailable.");
 
+        // ── PawnIO driver (LHM 0.9.5+ low-level access) ───────────────────────
+        // Without it LHM still loads, but CPU temps/clocks/power, SuperIO
+        // (motherboard temps, voltages, fans) and RAM timings are unavailable.
+        bool pawnIoInstalled = false;
+        string pawnIoVersion = "";
+        try
+        {
+            pawnIoInstalled = LibreHardwareMonitor.PawnIo.PawnIo.IsInstalled;
+            pawnIoVersion   = LibreHardwareMonitor.PawnIo.PawnIo.Version?.ToString() ?? "";
+        }
+        catch { }
+        DbgLog($"PawnIO installed: {pawnIoInstalled} {pawnIoVersion}");
+        if (!pawnIoInstalled)
+            Console.Error.WriteLine("WARNING: PawnIO driver not installed — CPU, motherboard and fan sensors will be unavailable.");
+        string statusJson = JsonSerializer.Serialize(new Dictionary<string, object>
+        {
+            ["is_admin"]         = isAdmin,
+            ["pawnio_installed"] = pawnIoInstalled,
+            ["pawnio_version"]   = pawnIoVersion,
+            ["lhm_version"]      = typeof(Computer).Assembly.GetName().Version?.ToString() ?? "",
+        });
+
         // ── Init LHM ──────────────────────────────────────────────────────────
         var initThread = new Thread(() =>
         {
@@ -330,6 +352,8 @@ class LHMBridge
                             var debugData = new Dictionary<string, object>
                             {
                                 ["is_admin"]   = isAdmin,
+                                ["pawnio_installed"] = pawnIoInstalled,
+                                ["pawnio_version"]   = pawnIoVersion,
                                 ["debug_mode"] = debugMode,
                                 ["tick"]       = tick,
                                 ["hw_count"]   = computer.Hardware.Count,
@@ -430,6 +454,11 @@ class LHMBridge
                     buf = Encoding.UTF8.GetBytes(m);
                     res.ContentType = "application/json";
                 }
+                else if (path == "/status")
+                {
+                    buf = Encoding.UTF8.GetBytes(statusJson);
+                    res.ContentType = "application/json";
+                }
                 else if (path == "/ready")
                 {
                     buf = Encoding.UTF8.GetBytes(ready ? "true" : "false");
@@ -475,6 +504,8 @@ class LHMBridge
                 {
                     var sb2 = new System.Text.StringBuilder();
                     sb2.AppendLine("SMN Register Dump");
+                    if (!AmdSmn.Available)
+                        sb2.AppendLine($"SMN unavailable: {AmdSmn.Status}");
                     // Zen4 (Raphael/Genoa) uses different UMC base than Zen3
                     uint[] bases = {
                         0x00050000, 0x00150000,  // Zen2/3 CH0, CH1
@@ -486,16 +517,14 @@ class LHMBridge
                         sb2.AppendLine($"\n--- Base 0x{b:X8} ---");
                         for (uint off = 0x00; off <= 0x50; off += 4)
                         {
-                            Ring0.WritePciConfig(0, 0xB8, b + off);
-                            Ring0.ReadPciConfig(0, 0xBC, out uint v);
+                            if (!AmdSmn.TryRead(b + off, out uint v)) continue;
                             if (v != 0 && v != 0xFFFFFFFF)
                                 sb2.AppendLine($"  +0x{off:X3} = 0x{v:X8} = {v}");
                         }
                         // Also check timing region
                         for (uint off = 0x200; off <= 0x240; off += 4)
                         {
-                            Ring0.WritePciConfig(0, 0xB8, b + off);
-                            Ring0.ReadPciConfig(0, 0xBC, out uint v);
+                            if (!AmdSmn.TryRead(b + off, out uint v)) continue;
                             if (v != 0 && v != 0xFFFFFFFF)
                                 sb2.AppendLine($"  +0x{off:X3} = 0x{v:X8} = {v}");
                         }
@@ -634,7 +663,7 @@ class LHMBridge
     // ── Sensor collection ─────────────────────────────────────────────────────
     static void CollectSensors(IHardware hw, Dictionary<string, List<SensorEntry>> result)
     {
-        var key = $"{hw.HardwareType}|{hw.Name}";
+        var key = $"{hw.HardwareType}|{CleanHardwareName(hw.Name)}";
         if (!result.ContainsKey(key))
             result[key] = new List<SensorEntry>();
 
@@ -655,6 +684,20 @@ class LHMBridge
         }
         foreach (var sub in hw.SubHardware)
             CollectSensors(sub, result);
+    }
+
+    // Some DIMMs return garbage SPD part-number bytes (NULs, control chars),
+    // e.g. "Kingston - KF560C40\0\0\0?\u0001?... (#1)". Cut at the first
+    // control character and keep LHM's " (#n)" slot suffix.
+    static string CleanHardwareName(string name)
+    {
+        if (string.IsNullOrEmpty(name) || !name.Any(char.IsControl)) return name;
+        string suffix = "";
+        var m = System.Text.RegularExpressions.Regex.Match(name, @"\s\(#\d+\)$");
+        if (m.Success) suffix = m.Value;
+        int cut = name.IndexOf(name.First(char.IsControl));
+        string head = name[..cut].TrimEnd(' ', '-', '?');
+        return head + suffix;
     }
 
     record SensorEntry
@@ -798,15 +841,12 @@ static class AmdMemoryTimings
         return null;
     }
 
-    // SMN indirect read via PCI config on AMD data fabric
+    // SMN read through LHM's PawnIO AMD family 17h+ module. The old path
+    // poked PCI config 0xB8/0xBC through WinRing0, which LHM 0.9.5+ removed.
     static uint ReadSMN(uint addr)
     {
-        const uint PCI_ADDR = 0x00000000; // bus=0, dev=0, fn=0
-        const uint SMN_INDEX = 0xB8;
-        const uint SMN_DATA  = 0xBC;
-
-        Ring0.WritePciConfig(PCI_ADDR, SMN_INDEX, addr);
-        Ring0.ReadPciConfig(PCI_ADDR, SMN_DATA, out uint data);
+        if (!AmdSmn.TryRead(addr, out uint data))
+            throw new InvalidOperationException(AmdSmn.Status);
         return data;
     }
 }
@@ -1632,36 +1672,53 @@ static class RamTester
     }
 }
 
-// Thin shim around LHM Ring0 for SMN access
-static class Ring0
+// SMN (System Management Network) access for AMD Zen CPUs via PawnIO.
+// LibreHardwareMonitor 0.9.5+ dropped WinRing0 (blocked by Windows' vulnerable
+// driver blocklist) and ships signed PawnIO modules instead; AmdFamily17
+// exposes ReadSmn for family 17h and newer (Zen1–Zen5).
+static class AmdSmn
 {
-    static readonly System.Reflection.MethodInfo? _readPci;
-    static readonly System.Reflection.MethodInfo? _writePci;
+    static readonly object _lock = new();
+    static LibreHardwareMonitor.PawnIo.AmdFamily17? _mod;
+    static bool _tried;
+    public static string Status { get; private set; } = "not initialized";
 
-    static Ring0()
+    public static bool Available
     {
-        var t = typeof(Computer).Assembly.GetType("LibreHardwareMonitor.Hardware.Ring0", throwOnError: false);
-        _readPci  = t?.GetMethod("ReadPciConfig",
-            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public,
-            null, new[] { typeof(uint), typeof(uint), typeof(uint).MakeByRefType() }, null);
-        _writePci = t?.GetMethod("WritePciConfig",
-            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public,
-            null, new[] { typeof(uint), typeof(uint), typeof(uint) }, null);
+        get { lock (_lock) { EnsureOpen(); return _mod != null; } }
     }
 
-    public static bool ReadPciConfig(uint pciAddr, uint regAddr, out uint value)
+    static void EnsureOpen()
+    {
+        if (_tried) return;
+        _tried = true;
+        try
+        {
+            if (!LibreHardwareMonitor.PawnIo.PawnIo.IsInstalled)
+            {
+                Status = "PawnIO driver not installed";
+                return;
+            }
+            // Family 17h+ only — the module refuses to load on other CPUs
+            _mod = new LibreHardwareMonitor.PawnIo.AmdFamily17();
+            Status = "ok";
+        }
+        catch (Exception ex)
+        {
+            _mod = null;
+            Status = $"AMD SMN module unavailable: {ex.Message}";
+        }
+    }
+
+    public static bool TryRead(uint addr, out uint value)
     {
         value = 0;
-        if (_readPci == null) return false;
-        var args = new object[] { pciAddr, regAddr, (uint)0 };
-        var ok = (bool?)_readPci.Invoke(null, args) ?? false;
-        value = (uint)args[2];
-        return ok;
-    }
-
-    public static bool WritePciConfig(uint pciAddr, uint regAddr, uint value)
-    {
-        if (_writePci == null) return false;
-        return (bool?)_writePci.Invoke(null, new object[] { pciAddr, regAddr, value }) ?? false;
+        lock (_lock)
+        {
+            EnsureOpen();
+            if (_mod == null) return false;
+            try { value = _mod.ReadSmn(addr); return true; }
+            catch (Exception ex) { Status = $"SMN read failed: {ex.Message}"; return false; }
+        }
     }
 }

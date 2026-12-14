@@ -671,7 +671,7 @@ def main():
             "fan": "RPM", "control": "%", "voltage": "V",
             "power": "W", "current": "A", "data": "GB",
             "smalldata": "MB", "throughput": "MB/s", "level": "%",
-            "factor": "×", "noise": "dB",
+            "factor": "×", "noise": "dB", "timing": "ns",
         }
         def _fmt_val(val, stype):
             if val is None:
@@ -2178,7 +2178,9 @@ def main():
             # (empty dict on first poll = still loading, not a real error)
             if bridge.get_data_snapshot():
                 reason = bridge.diagnose_na("cpu_temp")
-                if "permissions" in reason.lower() or "driver" in reason.lower():
+                if reason.startswith("PawnIO"):
+                    msg = f"⚠  {reason}"
+                elif "permissions" in reason.lower() or "driver" in reason.lower():
                     msg = "⚠  Run as Administrator to enable temperature sensors"
                 elif "not running" in reason.lower():
                     msg = "⚠  LHMBridge not running — restart the app"
@@ -2214,15 +2216,24 @@ def main():
         sticks_str = sticks_m.group(1) if sticks_m else "?"
         form_only  = _re.sub(r"\d+x\s*", "", ram_form_str).strip()
 
+        # DDR5 SPD hub temps arrive per stick as "DIMM #n" (LHM 0.9.6+). Each
+        # stick also reports constants like "Temperature Sensor Resolution"
+        # (0.25) and "Thermal Sensor High Limit" — never mistake those for a
+        # reading. Show the hottest stick, like HWiNFO's DIMM summary.
         ram_temp = None
+        _dimm_temps = []
         for key, sensors in bridge.get_data_snapshot().items():
             if "memory" not in key.lower(): continue
-            v = bridge.sensor_value_in(sensors,
-                ["Temperature", "Memory Temperature", "DIMM"],
-                "Temperature")
-            if v is not None and 10 <= v <= 90:
-                ram_temp = v
-                break
+            for s in sensors:
+                if s["Type"].lower() != "temperature":
+                    continue
+                n = s["Name"].lower()
+                if "limit" in n or "resolution" in n:
+                    continue
+                if (n.startswith("dimm") or "memory temperature" in n) and 10 <= s["Value"] <= 90:
+                    _dimm_temps.append(s["Value"])
+        if _dimm_temps:
+            ram_temp = max(_dimm_temps)
 
         if not _stress_active:
             draw_ring(ram_ring_usage, ram.percent, "USAGE", ACCENT_CPU, BLOCK_BG, max_val=100, unit="%")
@@ -2406,7 +2417,7 @@ def main():
         # Fans — rows are rebuilt only when the sensor list changes; values are
         # updated in place every tick (no flicker at 1 Hz).
         fans = bridge.find_all_fans()
-        fan_names = tuple(n for n, _ in fans)
+        fan_names = (tuple(n for n, _ in fans), bridge.pawnio_missing())
         if _fan_rows.get("_names") != fan_names:
             for w in fan_frame.winfo_children():
                 w.destroy()
@@ -2427,7 +2438,9 @@ def main():
                                  side="left", padx=(12,0), pady=6)
                     _fan_rows["vals"].append(vl)
             else:
-                tk.Label(fan_frame, text="No fan sensors found", fg="#a0a0a0",
+                no_fan_msg = ("PawnIO driver not installed — fan sensors unavailable"
+                              if bridge.pawnio_missing() else "No fan sensors found")
+                tk.Label(fan_frame, text=no_fan_msg, fg="#a0a0a0",
                          bg=BG, font=("Segoe UI", 9), padx=12).pack(anchor="w", pady=6)
         for vl, (_, fval) in zip(_fan_rows.get("vals", []), fans):
             vl.config(text=f"{fval:.0f} RPM" if fval > 0 else "0 RPM",
