@@ -1,12 +1,16 @@
 # app.py — HardwareToad v0.7.4 Beta  (unified tabbed UI)
 import collections
 import ctypes
+import json
+import os
 import queue
 import re
 import socket
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import ttk
@@ -14,7 +18,7 @@ from tkinter import ttk
 from PIL import Image, ImageDraw, ImageTk
 import psutil
 
-from .bridge import BridgeManager, get_bridge_token
+from .bridge import BridgeManager, get_bridge_token, sensor_uid_list
 from .constants import (
     ACCENT_CPU, ACCENT_DISK, ACCENT_FAN, ACCENT_GPU,
     ACCENT_NET, ACCENT_RAM, ACCENT_SYS, ACCENT_STRESS,
@@ -669,32 +673,25 @@ def main():
             "smalldata": "MB", "throughput": "MB/s", "level": "%",
             "factor": "×", "noise": "dB",
         }
-        _SANE = {
-            "temperature": (1,     110),
-            "load":        (0,     100),
-            "clock":       (1,   10000),
-            "fan":         (0,   10000),
-            "control":     (0,     100),
-            "voltage":     (0,      30),
-            "power":       (0,     600),
-            "current":     (0,     100),
-            "level":       (0,     100),
-        }
-
-        def _is_sane(val, stype):
-            if val is None:
-                return False
-            lo, hi = _SANE.get(stype.lower(), (-1e9, 1e9))
-            return lo <= val <= hi
-
         def _fmt_val(val, stype):
             if val is None:
                 return "—"
-            unit = _UNITS.get(stype.lower(), "")
-            if stype.lower() in ("clock",) and val >= 1000:
-                return f"{val/1000:.2f} GHz"
-            if stype.lower() in ("data",):
+            st = stype.lower()
+            unit = _UNITS.get(st, "")
+            if st == "clock":
+                return f"{val:.1f} MHz"
+            if st == "data":
                 return f"{val:.1f} GB" if val < 1000 else f"{val/1000:.2f} TB"
+            if st == "smalldata":
+                return f"{val:.0f} MB" if val < 10000 else f"{val/1024:.2f} GB"
+            if st == "throughput":   # LHM reports bytes/s
+                if val >= 1024**2: return f"{val/1024**2:.2f} MB/s"
+                if val >= 1024:    return f"{val/1024:.1f} KB/s"
+                return f"{val:.0f} B/s"
+            if st == "voltage":
+                return f"{val:.3f} V"
+            if st in ("fan", "noise"):
+                return f"{val:.0f} {unit}"
             if isinstance(val, float):
                 return f"{val:.1f}{' ' + unit if unit else ''}"
             return f"{val}{' ' + unit if unit else ''}"
@@ -724,6 +721,14 @@ def main():
                               font=(current_font[0], 9))
         raw_status.pack(side="right")
 
+        def _reset_stats():
+            bridge.reset_stats()
+            refresh_raw(reschedule=False)
+        tk.Button(hdr, text="⟲  Reset Min/Max", bg="#1a1a1a", fg="#cccccc",
+                  activebackground="#2a0a0a", activeforeground="white",
+                  font=(current_font[0], 9), relief="flat", padx=10, pady=2,
+                  cursor="hand2", command=_reset_stats).pack(side="right", padx=(0, 12))
+
         style = ttk.Style()
         style.theme_use("clam")
         style.configure("Raw.Treeview",
@@ -737,19 +742,23 @@ def main():
                   background=[("selected", "#1a0a0a")],
                   foreground=[("selected", "white")])
 
-        cols = ("sensor", "value", "min", "max")
+        cols = ("sensor", "value", "min", "max", "avg")
         tree = ttk.Treeview(rw, columns=cols, show="tree headings",
                             style="Raw.Treeview")
         tree.heading("#0",     text="Hardware",  anchor="w")
         tree.heading("sensor", text="Sensor",    anchor="w")
-        tree.heading("value",  text="Value",     anchor="e")
-        tree.heading("min",    text="Min",       anchor="e")
-        tree.heading("max",    text="Max",       anchor="e")
+        tree.heading("value",  text="Current",   anchor="e")
+        tree.heading("min",    text="Minimum",   anchor="e")
+        tree.heading("max",    text="Maximum",   anchor="e")
+        tree.heading("avg",    text="Average",   anchor="e")
         tree.column("#0",     width=200, stretch=False)
-        tree.column("sensor", width=280, stretch=False)
-        tree.column("value",  width=120, stretch=False, anchor="e")
-        tree.column("min",    width=100, stretch=False, anchor="e")
-        tree.column("max",    width=100, stretch=True,  anchor="e")
+        # Sensor names absorb extra width so the four value columns stay
+        # together on the right, like HWiNFO's sensor table.
+        tree.column("sensor", width=250, stretch=True)
+        tree.column("value",  width=110, stretch=False, anchor="e")
+        tree.column("min",    width=110, stretch=False, anchor="e")
+        tree.column("max",    width=110, stretch=False, anchor="e")
+        tree.column("avg",    width=110, stretch=False, anchor="e")
 
         vsb = ttk.Scrollbar(rw, orient="vertical",   command=tree.yview)
         hsb = ttk.Scrollbar(rw, orient="horizontal", command=tree.xview)
@@ -768,78 +777,91 @@ def main():
         tree.tag_configure("normal", foreground="#a0aec0")
         tree.tag_configure("dim",    foreground="#555555")
 
-        _sensor_minmax = {}
+        # Rows are created once and then updated in place every sample, so
+        # scroll position, selection and expanded groups survive refreshes.
+        # Min/Max/Avg come from the bridge sampler, which records every 1 Hz
+        # sample since app start (or the last reset) — like HWiNFO.
+        _row_iids = {}          # uid -> tree iid
+        _layout   = [None]      # tuple of uids currently laid out
 
-        def refresh_raw():
+        def _hw_order(k):
+            order = ["cpu", "gpu", "memory", "motherboard", "superio",
+                     "storage", "network"]
+            kl = k.lower()
+            for i, o in enumerate(order):
+                if kl.startswith(o):
+                    return (i, kl)
+            return (len(order), kl)
+
+        def refresh_raw(reschedule=True):
             if not rw.winfo_exists():
                 return
             data = bridge.get_data_snapshot()
             if not data:
                 raw_status.config(text="No data", fg="#555")
-                rw.after(2000, refresh_raw)
+                if reschedule:
+                    rw.after(1000, refresh_raw)
                 return
 
-            raw_status.config(text="● Live", fg="#22c55e")
-            expanded = {iid for iid in tree.get_children()
-                        if tree.item(iid, "open")}
-            tree.delete(*tree.get_children())
-            row_idx = 0
+            if bridge.fetch():
+                raw_status.config(text="● Live · 1 s", fg="#22c55e")
+            else:
+                raw_status.config(text="● Stale — bridge not responding", fg="#f59e0b")
+
+            stats = bridge.get_sensor_stats()
+            hw_keys = sorted(data.keys(), key=_hw_order)
+            uids_by_hw = {k: sensor_uid_list(k, data[k]) for k in hw_keys}
+            layout = tuple(u for k in hw_keys for u in uids_by_hw[k])
+
+            if layout != _layout[0]:
+                # Sensor set changed (first run / hardware appeared) — rebuild
+                expanded = {iid for iid in tree.get_children()
+                            if tree.item(iid, "open")}
+                first = _layout[0] is None
+                tree.delete(*tree.get_children())
+                _row_iids.clear()
+                row_idx = 0
+                for hw_key in hw_keys:
+                    hw_label = hw_key.split("|")[-1] if "|" in hw_key else hw_key
+                    hw_iid = tree.insert("", "end", iid=hw_key,
+                                         text=f"  {hw_label}", tags=("hw",),
+                                         open=(first or hw_key in expanded))
+                    for uid, s in zip(uids_by_hw[hw_key], data[hw_key]):
+                        row_tag = "odd" if row_idx % 2 else "even"
+                        row_idx += 1
+                        _row_iids[uid] = tree.insert(
+                            hw_iid, "end", values=(s["Name"], "", "", "", ""),
+                            tags=(row_tag,))
+                _layout[0] = layout
+
             total_sensors = 0
-
-            for hw_key in sorted(data.keys()):
-                sensors = data[hw_key]
-                hw_label = hw_key.split("|")[-1] if "|" in hw_key else hw_key
-                hw_iid = tree.insert("", "end", iid=hw_key,
-                                     text=f"  {hw_label}",
-                                     tags=("hw",),
-                                     open=(hw_key in expanded or not expanded))
-
-                for s in sensors:
-                    uid   = (hw_key, s["Name"])
-                    val   = s["Value"]
-                    stype = s["Type"]
+            for hw_key in hw_keys:
+                for uid, s in zip(uids_by_hw[hw_key], data[hw_key]):
                     total_sensors += 1
-
-                    if _is_sane(val, stype):
-                        if uid in _sensor_minmax:
-                            prev_min, prev_max, prev_avg, prev_n = _sensor_minmax[uid]
-                            if prev_avg > 0 and val > prev_avg * 3:
-                                new_min, new_max = prev_min, prev_max
-                                new_avg = prev_avg
-                                new_n   = prev_n
-                            else:
-                                new_min = min(prev_min, val)
-                                new_max = max(prev_max, val)
-                                new_n   = prev_n + 1
-                                new_avg = prev_avg + (val - prev_avg) / new_n
-                            _sensor_minmax[uid] = (new_min, new_max, new_avg, new_n)
-                        else:
-                            new_min = new_max = val
-                            _sensor_minmax[uid] = (val, val, val, 1)
-                        min_str = _fmt_val(new_min, stype)
-                        max_str = _fmt_val(new_max, stype)
+                    iid = _row_iids.get(uid)
+                    if iid is None:
+                        continue
+                    val, stype = s["Value"], s["Type"]
+                    st = stats.get(uid)
+                    if st:
+                        mn, mx, avg, _ = st
+                        mn_s, mx_s, avg_s = (_fmt_val(mn, stype), _fmt_val(mx, stype),
+                                             _fmt_val(avg, stype))
                     else:
-                        if uid in _sensor_minmax:
-                            new_min, new_max, _, _ = _sensor_minmax[uid]
-                            min_str = _fmt_val(new_min, stype)
-                            max_str = _fmt_val(new_max, stype)
-                        else:
-                            min_str = "—"
-                            max_str = "—"
+                        mn_s = mx_s = avg_s = "—"
+                    row_tag = tree.item(iid, "tags")[0]
+                    tree.item(iid,
+                              values=(s["Name"], _fmt_val(val, stype), mn_s, mx_s, avg_s),
+                              tags=(row_tag, _val_color(val, stype)))
 
-                    color_tag = _val_color(val, stype)
-                    row_tag   = "odd" if row_idx % 2 else "even"
-                    row_idx  += 1
-
-                    tree.insert(hw_iid, "end",
-                                values=(s["Name"],
-                                        _fmt_val(val, stype),
-                                        min_str,
-                                        max_str),
-                                tags=(row_tag, color_tag))
-
-            raw_count.config(text=f"{total_sensors} sensors")
-            rw.after(2000, refresh_raw)
+            elapsed = int(time.time() - bridge.stats_since)
+            h, rem = divmod(elapsed, 3600)
+            m, sec = divmod(rem, 60)
+            raw_count.config(
+                text=f"{total_sensors} sensors · {bridge.sample_count} samples · "
+                     f"stats {h:d}:{m:02d}:{sec:02d}")
+            if reschedule:
+                rw.after(1000, refresh_raw)
 
         refresh_raw()
 
@@ -1388,8 +1410,7 @@ def main():
             pct = 0.50 + (attempt / 40) * 0.48
             _set_progress(pct)
             try:
-                r = urllib.request.urlopen(
-                    f"http://127.0.0.1:{bridge.port}/sensors", timeout=2)
+                r = bridge._make_request("/sensors", timeout=2)
                 data = json.loads(r.read())
                 has_cpu = any(
                     "cpu" in k.lower() and
@@ -1417,79 +1438,79 @@ def main():
             pass
 
     def _bridge_start_thread():
+        import subprocess as _sp
+        import urllib.error as _ue
+
+        def _probe_ready():
+            """'ready' / 'starting' / 'foreign' (403: stale bridge with another
+            token) / 'down' (nothing listening)."""
+            try:
+                r = bridge._make_request("/ready", timeout=1)
+                return "ready" if r.read().decode() == "true" else "starting"
+            except _ue.HTTPError as e:
+                return "foreign" if e.code == 403 else "down"
+            except Exception:
+                return "down"
+
         try:
-            import ctypes as _ct
-            import subprocess as _sp
-
-            def _is_admin_local():
-                try:
-                    return bool(_ct.windll.shell32.IsUserAnAdmin())
-                except Exception:
-                    return False
-
-            # ── Phase 1: check if bridge is already up (dev.bat pre-launches it) ─
-            # dev.bat waits for /ready before starting Python, so in 99% of cases
-            # the bridge is already running. Just do a quick multi-attempt check
-            # (a few retries in case of tiny timing gap) then move on fast.
+            # ── Phase 1: bridge already running? (dev.bat pre-launches it) ──
             _set_progress(0.05, "Initializing sensors...")
-            for i in range(8):             # 8 × 0.25s = 2s max quick check
-                time.sleep(0.25)
-                _set_progress(0.05 + (i / 8) * 0.45)
-                try:
-                    r = urllib.request.urlopen(
-                        f"http://127.0.0.1:{bridge.port}/ready", timeout=1)
-                    if r.read().decode() == "true":
-                        _set_progress(0.50, "Loading sensor data...")
-                        _do_wait_sensors()
-                        _finish_splash()
-                        return
-                except Exception:
-                    pass
-
-            # ── Phase 1b: bridge not up yet — poll for up to 20s more ────────
-            # Fallback for when app is launched without dev.bat or bridge is slow.
-            for i in range(80):            # 80 × 0.25s = 20s
-                time.sleep(0.25)
-                _set_progress(0.05 + (i / 80) * 0.45)
-                try:
-                    r = urllib.request.urlopen(
-                        f"http://127.0.0.1:{bridge.port}/ready", timeout=1)
-                    if r.read().decode() == "true":
-                        _set_progress(0.50, "Loading sensor data...")
-                        _do_wait_sensors()
-                        _finish_splash()
-                        return
-                except Exception:
-                    pass
-
-            # ── Phase 2: bridge not started by dev.bat — launch it ourselves ─
-            _set_progress(0.20, "Launching sensor bridge...")
-            path = bridge._get_bridge_path()
-            if path:
-                if _is_admin_local():
-                    si, cf = bridge._windows_startup_info()
-                    try:
-                        bridge._bridge_proc = _sp.Popen(
-                            [path, f"--port={bridge.port}"],
-                            stdout=_sp.DEVNULL, stderr=_sp.DEVNULL,
-                            startupinfo=si, creationflags=cf,
-                        )
-                    except Exception:
-                        pass
-                else:
-                    bridge._launch_bridge_elevated(path)
-
-                # Wait for /ready after self-launch (another 15s)
-                for i in range(60):
-                    time.sleep(0.25)
-                    _set_progress(0.20 + (i / 60) * 0.30)
-                    try:
-                        r = urllib.request.urlopen(
-                            f"http://127.0.0.1:{bridge.port}/ready", timeout=1)
-                        if r.read().decode() == "true":
+            state = "down"
+            for i in range(4):             # ~1 s quick check
+                state = _probe_ready()
+                if state in ("ready", "foreign"):
+                    break
+                if state == "starting":
+                    # dev.bat bridge is up but LHM still initializing — wait
+                    for j in range(60):
+                        time.sleep(0.25)
+                        _set_progress(0.05 + (j / 60) * 0.45)
+                        if _probe_ready() == "ready":
                             break
-                    except Exception:
-                        pass
+                    state = "ready"
+                    break
+                time.sleep(0.25)
+                _set_progress(0.05 + (i / 4) * 0.10)
+
+            if state == "foreign":
+                # A bridge left over from a previous session holds the port and
+                # rejects our token — replace it with a fresh one.
+                _set_progress(0.15, "Restarting sensor bridge...")
+                try:
+                    _sp.run(["taskkill", "/f", "/im", "LHMBridge.exe"],
+                            stdout=_sp.DEVNULL, stderr=_sp.DEVNULL,
+                            creationflags=getattr(_sp, "CREATE_NO_WINDOW", 0),
+                            timeout=5)
+                except Exception:
+                    pass
+                time.sleep(0.5)
+                state = "down"
+
+            if state == "down":
+                # ── Phase 2: launch it ourselves (integrity check + token) ──
+                _set_progress(0.20, "Launching sensor bridge...")
+                path = bridge._get_bridge_path()
+                if path and bridge._verify_bridge_integrity(path):
+                    env = os.environ.copy()
+                    env["HARDWARETOAD_TOKEN"] = get_bridge_token()
+                    if ctypes.windll.shell32.IsUserAnAdmin():
+                        si, cf = bridge._windows_startup_info()
+                        try:
+                            bridge._bridge_proc = _sp.Popen(
+                                [path, f"--port={bridge.port}"],
+                                stdout=_sp.DEVNULL, stderr=_sp.DEVNULL,
+                                startupinfo=si, creationflags=cf, env=env,
+                            )
+                        except Exception:
+                            pass
+                    else:
+                        bridge._launch_bridge_elevated(path)
+
+                    for i in range(80):    # up to 20 s for LHM ring0 init
+                        time.sleep(0.25)
+                        _set_progress(0.20 + (i / 80) * 0.30)
+                        if _probe_ready() == "ready":
+                            break
 
             _set_progress(0.50, "Loading sensor data...")
             _do_wait_sensors()
@@ -1504,6 +1525,8 @@ def main():
     # Wait for bridge thread to finish — ensures bridge._bridge_data is populated
     # before the main window's first update_sensors() call runs.
     _t.join(timeout=30)
+    # 1 Hz background sampler — all bridge HTTP happens off the UI thread
+    bridge.start_sampler()
 
     # ══════════════════════════════════════════════════════════════════════════
     # MAIN WINDOW — single window, MSI Center style with top tabs
@@ -1998,7 +2021,7 @@ def main():
     ram_type_lbl    = list_row("Type",        "#cccccc")
     ram_form_lbl    = list_row("Form Factor", "#cccccc")
     ram_sticks_lbl  = list_row("Sticks",      "#cccccc")
-    ram_timing_lbl  = list_row("SPD Timings", "#cccccc")
+    ram_timing_lbl  = list_row("Timings", "#cccccc")
     ram_voltage_lbl = list_row("Voltage",     "#cccccc")
 
     # Network
@@ -2071,6 +2094,8 @@ def main():
 
     # ── Update sensors loop ───────────────────────────────────────────────────
     _last_net = [None]
+    _fan_rows = {}     # fan list rows, rebuilt only when the sensor set changes
+    _mobo_rows = {}    # motherboard rows per frame, same idea
 
     def _set(lbl, text, fg):
         col = getattr(lbl, "_stat_col", None)
@@ -2090,7 +2115,7 @@ def main():
             ev is not None and not ev.is_set()
             for ev in stress_manager._stop_events.values()
         )
-        _poll_interval = 5000 if _stress_active else 2000
+        _poll_interval = 5000 if _stress_active else 1000
 
         if not bridge.fetch():
             root.after(_poll_interval, update_sensors)
@@ -2118,9 +2143,28 @@ def main():
             p = bridge.sensor_value_in(sensors, ["CPU Package", "CPU Cores", "Package"], "Power")
             if p is not None:
                 cpu_power = p
-            v = bridge.sensor_value_in(sensors, ["CPU Core", "Core"], "Voltage")
+            # Prefer real core voltage (SVI telemetry / Intel "CPU Core") over a
+            # single core's VID request, which is what "Core #1 VID" is.
+            v = bridge.sensor_value_in(sensors, ["SVI2 TFN", "SVI3 TFN", "CPU Core"], "Voltage")
             if v is not None:
                 cpu_voltage = v
+        if cpu_voltage is None:
+            # SuperIO Vcore is what HWiNFO shows as the board-measured Vcore
+            for key, sensors in bridge.get_data_snapshot().items():
+                if not key.lower().startswith("superio"):
+                    continue
+                v = bridge.sensor_value_in(sensors, ["Vcore", "CPU Core"], "Voltage")
+                if v is not None and 0.3 <= v <= 2.0:
+                    cpu_voltage = v
+                    break
+        if cpu_voltage is None:
+            for key, sensors in bridge.get_data_snapshot().items():
+                if "cpu" not in key.lower():
+                    continue
+                vids = [s["Value"] for s in sensors
+                        if s["Type"].lower() == "voltage" and "vid" in s["Name"].lower()]
+                if vids:
+                    cpu_voltage = max(vids)
 
         graph_cpu_temps.append(cpu_temp)
         if not _stress_active:
@@ -2257,7 +2301,9 @@ def main():
                 lbls = gpu_frames[i]
                 sensors = bridge.data.get(key, [])
                 g_temp = bridge.sensor_value_in(sensors, ["GPU Core", "Core", "Temperature"], "Temperature")
-                g_usage = bridge.sensor_value_in(sensors, ["D3D 3D", "GPU Core", "GPU Total", "Core"], "Load")
+                # GPU-Z "GPU Load" = driver-reported core load; D3D 3D is only
+                # a fallback (it misses compute/CUDA work entirely).
+                g_usage = bridge.sensor_value_in(sensors, ["GPU Core", "GPU Total", "D3D 3D", "Core"], "Load")
                 g_clock = bridge.sensor_value_in(sensors, ["GPU Core", "Core"], "Clock")
                 g_vram = (bridge.sensor_value_in(sensors, ["GPU Memory Used", "Memory Used", "D3D Shared Memory Used"], "SmallData") or
                           bridge.sensor_value_in(sensors, ["GPU Memory Used", "Memory Used"], "Data"))
@@ -2357,26 +2403,35 @@ def main():
                         _set(sec_load_lbl[0], f"{g_usage:.0f}%" if g_usage is not None else None, "#cccccc")
                         _set(sec_vram_lbl[0], f"{g_vram:.0f} MB" if g_vram is not None else None, "#cccccc")
 
-        # Fans
-        for w in fan_frame.winfo_children():
-            w.destroy()
+        # Fans — rows are rebuilt only when the sensor list changes; values are
+        # updated in place every tick (no flicker at 1 Hz).
         fans = bridge.find_all_fans()
-        if fans:
-            for fi, (fname, fval) in enumerate(fans):
-                row = tk.Frame(fan_frame, bg=ROW_BG)
-                row.pack(fill="x")
-                tk.Frame(row, bg="#1a1a1a", height=1).pack(side="bottom", fill="x")
-                txt = f"{fval:.0f} RPM" if fval > 0 else "0 RPM"
-                tk.Label(row, text=txt, fg="#cccccc" if fval > 0 else "#555555",
-                         bg=ROW_BG, font=("Segoe UI", 10, "bold"),
-                         width=10, anchor="e").pack(side="right", padx=(0,16))
-                display_name = fname if len(fname) <= 22 else fname[:21] + "…"
-                tk.Label(row, text=display_name, fg="#b0b0b0", bg=ROW_BG,
-                         font=("Segoe UI", 9), anchor="w").pack(
-                             side="left", padx=(12,0), pady=6)
-        else:
-            tk.Label(fan_frame, text="No fan sensors found", fg="#a0a0a0",
-                     bg=BG, font=("Segoe UI", 9), padx=12).pack(anchor="w", pady=6)
+        fan_names = tuple(n for n, _ in fans)
+        if _fan_rows.get("_names") != fan_names:
+            for w in fan_frame.winfo_children():
+                w.destroy()
+            _fan_rows.clear()
+            _fan_rows["_names"] = fan_names
+            _fan_rows["vals"] = []
+            if fans:
+                for fname, _ in fans:
+                    row = tk.Frame(fan_frame, bg=ROW_BG)
+                    row.pack(fill="x")
+                    tk.Frame(row, bg="#1a1a1a", height=1).pack(side="bottom", fill="x")
+                    vl = tk.Label(row, text="", bg=ROW_BG, font=("Segoe UI", 10, "bold"),
+                                  width=10, anchor="e")
+                    vl.pack(side="right", padx=(0,16))
+                    display_name = fname if len(fname) <= 22 else fname[:21] + "…"
+                    tk.Label(row, text=display_name, fg="#b0b0b0", bg=ROW_BG,
+                             font=("Segoe UI", 9), anchor="w").pack(
+                                 side="left", padx=(12,0), pady=6)
+                    _fan_rows["vals"].append(vl)
+            else:
+                tk.Label(fan_frame, text="No fan sensors found", fg="#a0a0a0",
+                         bg=BG, font=("Segoe UI", 9), padx=12).pack(anchor="w", pady=6)
+        for vl, (_, fval) in zip(_fan_rows.get("vals", []), fans):
+            vl.config(text=f"{fval:.0f} RPM" if fval > 0 else "0 RPM",
+                      fg="#cccccc" if fval > 0 else "#555555")
 
         # Motherboard sensors
         mobo = bridge.get_mobo_sensors()
@@ -2392,32 +2447,43 @@ def main():
                 mobo_name_lbl.config(text=board_name)
 
                 def _rebuild_mobo_frame(frame, entries, unit, accent, empty_msg):
-                    for w in frame.winfo_children():
-                        w.destroy()
                     valid = [e for e in entries
                              if e.get("value") is not None]
-                    if not valid:
-                        tk.Label(frame, text=empty_msg, fg="#a0a0a0",
-                                 bg=BG, font=("Segoe UI", 9), padx=12
-                                 ).pack(anchor="w", pady=2)
-                        return
-                    for fi, e in enumerate(valid):
-                        row = tk.Frame(frame, bg=ROW_BG)
-                        row.pack(fill="x")
-                        tk.Frame(row, bg="#1a1a1a", height=1).pack(side="bottom", fill="x")
-                        val_str = f"{e['value']:.1f}{unit}"
-                        if unit == "°C":
-                            col = temp_color(e["value"])
+                    names = tuple(e["name"] for e in valid)
+                    cache = _mobo_rows.setdefault(str(frame), {})
+                    if cache.get("_names") != names:
+                        for w in frame.winfo_children():
+                            w.destroy()
+                        cache.clear()
+                        cache["_names"] = names
+                        cache["vals"] = []
+                        if not valid:
+                            tk.Label(frame, text=empty_msg, fg="#a0a0a0",
+                                     bg=BG, font=("Segoe UI", 9), padx=12
+                                     ).pack(anchor="w", pady=2)
+                        for e in valid:
+                            row = tk.Frame(frame, bg=ROW_BG)
+                            row.pack(fill="x")
+                            tk.Frame(row, bg="#1a1a1a", height=1).pack(side="bottom", fill="x")
+                            vl = tk.Label(row, text="", bg=ROW_BG,
+                                          font=("Segoe UI", 10, "bold"),
+                                          width=10, anchor="e")
+                            vl.pack(side="right", padx=(0, 16))
+                            name = e["name"]
+                            display = name if len(name) <= 22 else name[:21] + "…"
+                            tk.Label(row, text=display, fg="#b0b0b0", bg=ROW_BG,
+                                     font=("Segoe UI", 9), anchor="w").pack(
+                                         side="left", padx=(12, 0), pady=5)
+                            cache["vals"].append(vl)
+                    for vl, e in zip(cache["vals"], valid):
+                        if unit == " RPM":
+                            val_str = f"{e['value']:.0f}{unit}"
+                        elif unit == " V":
+                            val_str = f"{e['value']:.3f}{unit}"
                         else:
-                            col = "#cccccc"
-                        tk.Label(row, text=val_str, fg=col, bg=ROW_BG,
-                                 font=("Segoe UI", 10, "bold"),
-                                 width=10, anchor="e").pack(side="right", padx=(0, 16))
-                        name = e["name"]
-                        display = name if len(name) <= 22 else name[:21] + "…"
-                        tk.Label(row, text=display, fg="#b0b0b0", bg=ROW_BG,
-                                 font=("Segoe UI", 9), anchor="w").pack(
-                                     side="left", padx=(12, 0), pady=5)
+                            val_str = f"{e['value']:.1f}{unit}"
+                        col = temp_color(e["value"]) if unit == "°C" else "#cccccc"
+                        vl.config(text=val_str, fg=col)
 
                 _rebuild_mobo_frame(
                     mobo_temps_frame,
@@ -2445,21 +2511,37 @@ def main():
             mobo_section.pack_forget()
 
         # Storage
-        storage_keys = sorted([k for k in bridge.data if "storage" in k.lower()])
+        # Match each WMI disk to its LHM storage entry by model name — WMI order
+        # and sorted LHM keys differ, which used to show another drive's data.
+        _snap = bridge.get_data_snapshot()
+        storage_keys = sorted([k for k in _snap if "storage" in k.lower()])
+        _unclaimed = list(storage_keys)
+        _disk_key = {}
+        for i, disk in enumerate(all_disks):
+            model = disk.get("model", "").strip().lower()
+            for k in _unclaimed:
+                kname = (k.split("|", 1)[1] if "|" in k else k).strip().lower()
+                if model and (kname == model or kname in model or model in kname):
+                    _disk_key[i] = k
+                    _unclaimed.remove(k)
+                    break
+        for i in range(len(all_disks)):   # positional fallback for leftovers
+            if i not in _disk_key and _unclaimed:
+                _disk_key[i] = _unclaimed.pop(0)
         for i in range(len(all_disks)):
             if i not in disk_frames:
                 continue
             lbls = disk_frames[i]
-            sensors = bridge.data.get(storage_keys[i], []) if i < len(storage_keys) else []
-            health = (
-                bridge.sensor_value_in(sensors, ["Remaining Life"], "Level") or
-                bridge.sensor_value_in(sensors, ["Percentage Used"], "Level") or
-                bridge.sensor_value_in(sensors, ["Health", "Life"], "Level")
-            )
-            if health is not None:
+            sensors = _snap.get(_disk_key[i], []) if i in _disk_key else []
+            # Explicit None checks: a brand-new NVMe reports "Percentage Used"
+            # = 0, which an `or` chain treated as missing (health showed "—").
+            health = bridge.sensor_value_in(sensors, ["Remaining Life"], "Level")
+            if health is None:
                 pu = bridge.sensor_value_in(sensors, ["Percentage Used"], "Level")
-                if pu is not None and health == pu:
+                if pu is not None:
                     health = max(0, 100 - pu)
+            if health is None:
+                health = bridge.sensor_value_in(sensors, ["Health", "Life"], "Level")
             temp   = bridge.sensor_value_in(sensors, ["Temperature", "Composite"], "Temperature")
             read   = bridge.sensor_value_in(sensors, ["Total Bytes Read", "Data Read"], "Data")
             write  = bridge.sensor_value_in(sensors, ["Total Bytes Written", "Data Written"], "Data")
@@ -2482,8 +2564,13 @@ def main():
             else:
                 _set(lbls["poh"], None, "#cccccc")
 
-            # Rebuild partition bar rows
+            # Rebuild partition bar rows — disk usage changes slowly, and
+            # enumerating partitions every 1 s tick is wasted work.
             pf = lbls["parts_frame"]
+            _now = time.monotonic()
+            if _now - lbls.get("_parts_t", -1e9) < 10 and pf.winfo_children():
+                continue
+            lbls["_parts_t"] = _now
             for w in pf.winfo_children():
                 w.destroy()
             try:
@@ -2526,13 +2613,15 @@ def main():
         # Network
         try:
             n_now = psutil.net_io_counters()
+            t_now = time.monotonic()
             if _last_net[0] is not None:
-                elapsed = 2.0
-                net_up   = (n_now.bytes_sent - _last_net[0].bytes_sent) / elapsed / 1024
-                net_down = (n_now.bytes_recv - _last_net[0].bytes_recv) / elapsed / 1024
+                prev, t_prev = _last_net[0]
+                elapsed = max(t_now - t_prev, 0.1)   # real interval, not assumed
+                net_up   = (n_now.bytes_sent - prev.bytes_sent) / elapsed / 1024
+                net_down = (n_now.bytes_recv - prev.bytes_recv) / elapsed / 1024
             else:
                 net_up = net_down = None
-            _last_net[0] = n_now
+            _last_net[0] = (n_now, t_now)
         except Exception:
             net_up = net_down = None
 

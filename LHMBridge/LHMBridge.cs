@@ -29,6 +29,7 @@ class LHMBridge
     static string      _cachedMobo      = "{}";
     static string      _cachedDebug     = "{}";
     static readonly object _cacheLock   = new();
+    const int          PollIntervalMs   = 1000;
 
     // ── Debug log — circular buffer, thread-safe ──────────────────────────────
     static readonly List<string> _debugLog = new();
@@ -173,12 +174,22 @@ class LHMBridge
         var pollThread = new Thread(() =>
         {
             int tick = 0;
+            Thread? stuckUpdate = null;   // update thread that overran its timeout
+            var clock = System.Diagnostics.Stopwatch.StartNew();
             while (true)
             {
+                long tickStart = clock.ElapsedMilliseconds;
                 try
                 {
-                    if (ready && computer != null)
+                    // Never run two hw.Update() passes at once — if the last one hung
+                    // (e.g. a slow storage/SMBus read), wait for it before starting another.
+                    if (stuckUpdate != null && stuckUpdate.IsAlive)
                     {
+                        DbgLog("Previous hardware update still running — skipping tick");
+                    }
+                    else if (ready && computer != null)
+                    {
+                        stuckUpdate = null;
                         var result  = new Dictionary<string, List<SensorEntry>>();
                         float? cpuTemp = null;
 
@@ -255,7 +266,14 @@ class LHMBridge
                         });
                         updateThread.IsBackground = true;
                         updateThread.Start();
-                        updateThread.Join(TimeSpan.FromSeconds(5));
+                        bool completed = updateThread.Join(TimeSpan.FromSeconds(5));
+                        if (!completed)
+                        {
+                            // The thread is still writing into `result` — publishing it
+                            // now would race. Keep the previous snapshot this tick.
+                            stuckUpdate = updateThread;
+                            DbgLog("Hardware update exceeded 5s — keeping previous snapshot");
+                        }
 
                         // AMD memory timings — read every 10 ticks (20s) since static
                         string timingsJson = _cachedTimings;
@@ -265,7 +283,7 @@ class LHMBridge
                             timingsJson = JsonSerializer.Serialize(timings ?? new Dictionary<string, object>());
                         }
 
-                        if (result.Count > 0)
+                        if (completed && result.Count > 0)
                         {
                             var json = JsonSerializer.Serialize(result);
                             var cpuTempStr = cpuTemp.HasValue
@@ -286,7 +304,7 @@ class LHMBridge
                                 {
                                     foreach (var s in sub.Sensors)
                                     {
-                                        if (s.Value == null || !s.Value.HasValue) continue;
+                                        if (s.Value == null || !s.Value.HasValue || !float.IsFinite(s.Value.Value)) continue;
                                         var entry = new { name = s.Name, value = (float)s.Value };
                                         switch (s.SensorType)
                                         {
@@ -333,8 +351,15 @@ class LHMBridge
                         tick++;
                     }
                 }
-                catch { }
-                Thread.Sleep(2000);
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"Poll loop error: {ex.GetType().Name}: {ex.Message}");
+                    DbgLog($"Poll loop EXCEPTION: {ex}");
+                }
+                // Fixed 1000 ms sampling cadence (HWiNFO/GPU-Z style): sleep only
+                // for whatever is left of the interval after the update work.
+                long elapsed = clock.ElapsedMilliseconds - tickStart;
+                Thread.Sleep((int)Math.Max(100, PollIntervalMs - elapsed));
             }
         });
         pollThread.IsBackground = true;
@@ -504,7 +529,7 @@ class LHMBridge
                 {
                     name  = s.Name,
                     type  = s.SensorType.ToString(),
-                    value = s.Value.HasValue ? (float?)s.Value.Value : null,
+                    value = s.Value.HasValue && float.IsFinite(s.Value.Value) ? (float?)s.Value.Value : null,
                     note  = GetSensorNote(s),
                 }).ToList();
 
@@ -516,7 +541,7 @@ class LHMBridge
                     {
                         name  = s.Name,
                         type  = s.SensorType.ToString(),
-                        value = s.Value.HasValue ? (float?)s.Value.Value : null,
+                        value = s.Value.HasValue && float.IsFinite(s.Value.Value) ? (float?)s.Value.Value : null,
                         note  = GetSensorNote(s),
                     }).ToList(),
                 }).ToList();
@@ -538,6 +563,7 @@ class LHMBridge
     static string GetSensorNote(ISensor s)
     {
         if (!s.Value.HasValue)  return "no value (null)";
+        if (!float.IsFinite(s.Value.Value)) return "excluded: NaN/Infinity";
         if (s.SensorType == SensorType.Temperature)
         {
             if (s.Value <= 0)   return "excluded: value <= 0 (uninitialized)";
@@ -615,6 +641,9 @@ class LHMBridge
         foreach (var s in hw.Sensors)
         {
             if (s.Value == null) continue;
+            // NaN / ±Infinity can't be serialized to JSON — one bad sensor used to
+            // make the whole snapshot fail, leaving /sensors empty forever.
+            if (!float.IsFinite(s.Value.Value)) continue;
             // Skip clearly invalid temperature readings (0°C = uninitialized sensor)
             if (s.SensorType == SensorType.Temperature && s.Value <= 0) continue;
             result[key].Add(new SensorEntry
@@ -726,37 +755,43 @@ static class AmdMemoryTimings
             // Try to find which UMC base has valid data
             foreach (var umcBase in umcBases)
             {
-                // Register layout from ZenTimings/ZenStates-Core analysis:
-                // UMC+0x200: tCL[6:0] | tRCDWR[13:8] | tRCDRD[21:16] | tRP[29:24]
-                // UMC+0x204: tRAS[14:0]
+                // Register layout (ZenStates-Core / ZenTimings, Zen2–Zen4):
+                //   UMC+0x200: memory clock config (Zen4: MCLK MHz in [15:0])
+                //   UMC+0x204: tCL[5:0] | tRAS[14:8] | tRCDRD[21:16] | tRCDWR[29:24]
+                //   UMC+0x208: tRC[7:0] | tRP[21:16]
+                // The old decoder read tCL from 0x200 and tRAS as 15 bits of 0x204,
+                // which produced nonsense like 56-5-0-24606 on a CL30 DDR5 kit.
                 uint reg200 = ReadSMN(umcBase + 0x200);
                 uint reg204 = ReadSMN(umcBase + 0x204);
+                uint reg208 = ReadSMN(umcBase + 0x208);
 
-                uint cl    = (reg200 >>  0) & 0x7F;
-                uint rcdrd = (reg200 >> 16) & 0x7F;
-                uint rp    = (reg200 >> 24) & 0x7F;
-                uint ras   = (reg204 >>  0) & 0x7FFF;
+                uint cl     = (reg204 >>  0) & 0x3F;
+                uint ras    = (reg204 >>  8) & 0x7F;
+                uint rcdrd  = (reg204 >> 16) & 0x3F;
+                uint rcdwr  = (reg204 >> 24) & 0x3F;
+                uint rc     = (reg208 >>  0) & 0xFF;
+                uint rp     = (reg208 >> 16) & 0x3F;
 
-                if (cl >= 8 && cl <= 100 && ras >= 20)
+                // Plausibility: every primary timing must be in a real-world range,
+                // and tRC ≈ tRAS + tRP. Anything else is a wrong base / no access.
+                bool plausible =
+                    cl >= 8 && cl <= 64 && rcdrd >= 8 && rcdrd <= 80 &&
+                    rp >= 8 && rp <= 80 && ras >= 20 && ras <= 127 &&
+                    rc >= ras && Math.Abs((int)rc - (int)(ras + rp)) <= 8;
+                if (!plausible) continue;
+
+                var result = new Dictionary<string, object>
                 {
-                    // Additional timings
-                    uint reg20C = ReadSMN(umcBase + 0x20C);
-                    uint reg210 = ReadSMN(umcBase + 0x210);
-                    uint rfc  = reg20C & 0xFFFF;
-                    uint rfc2 = reg210 & 0xFFFF;
-
-                    // Command Rate register
-                    uint reg2B0 = ReadSMN(umcBase + 0x2B0);
-                    string cr = ((reg2B0 & 0x1) == 1) ? "2T" : "1T";
-
-                    return new Dictionary<string, object>
-                    {
-                        ["tCL"]   = cl,  ["tRCDRD"] = rcdrd,
-                        ["tRP"]   = rp,  ["tRAS"]   = ras,
-                        ["tRFC"]  = rfc, ["tRFC2"]  = rfc2,
-                        ["CR"]    = cr,  ["source"]  = "SMN"
-                    };
-                }
+                    ["tCL"]    = cl,    ["tRCDRD"] = rcdrd,
+                    ["tRCDWR"] = rcdwr, ["tRP"]    = rp,
+                    ["tRAS"]   = ras,   ["tRC"]    = rc,
+                    ["source"] = "SMN"
+                };
+                // Zen4 (DDR5) stores MCLK directly in MHz — report it when sane
+                uint mclk = reg200 & 0xFFFF;
+                if (mclk >= 1600 && mclk <= 5000)
+                    result["MCLK"] = mclk;
+                return result;
             }
         }
         catch { }

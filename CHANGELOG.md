@@ -5,6 +5,27 @@ All notable changes to HardwareToad will be documented here.
 
 ---
 
+## [Unreleased]
+
+### Fixed
+- **Sensors could be empty forever** — one sensor reporting NaN/Infinity made LHMBridge's JSON serialization throw every poll, so `/sensors` stayed `{}`; non-finite values are now dropped and poll-loop errors are logged instead of silently swallowed
+- LHMBridge no longer publishes a half-written snapshot when a hardware update overruns its 5 s timeout, and never runs two update passes at once
+- **Startup took ~45 s** — `app.py` used `json`/`urllib`/`os` without importing them, so every splash-screen readiness check failed silently and ran into its timeout
+- `python main.py` without `dev.bat` now finds the bridge in `dist\LHMBridge`, launches it with the auth token and integrity check, and replaces a stale bridge from a previous session
+- Disk cards showed **another drive's** temperature/health — WMI disks are now matched to LHM storage by model name
+- NVMe health showed "—" for brand-new drives (Percentage Used = 0)
+- AMD RAM timings decoded from the wrong UMC registers (e.g. `56-5-0-24606`); now read from UMC+0x204/0x208 with a plausibility check (tRC ≈ tRAS + tRP)
+- Raw Sensors min/max froze after any spike (values > 3× average were discarded) and mixed up sensors that share a name
+- Network speed assumed a fixed 2 s interval; now uses the measured interval
+- CPU voltage shows board-measured Vcore (SVI telemetry / SuperIO) instead of one core's VID; GPU load prefers driver-reported core load like GPU-Z
+
+### Changed
+- **1 Hz sampling** (HWiNFO/GPU-Z style) — LHMBridge polls on a fixed 1000 ms cadence; the app samples in a background thread so a slow bridge can never freeze the UI
+- **Raw Sensors** is now an HWiNFO-style table: Current / Minimum / Maximum / Average from every sample since launch, updated in place (scroll and selection survive), with a Reset Min/Max button and sample counter
+- Fan, motherboard and partition rows update in place instead of being rebuilt every tick
+
+---
+
 ## [v0.8.1 Beta] - 2026-04-02
 
 ### Fixed

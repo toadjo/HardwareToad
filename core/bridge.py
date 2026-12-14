@@ -58,12 +58,64 @@ def ensure_admin() -> None:
         _relaunch_as_admin()
 
 
+SAMPLE_INTERVAL = 1.0   # seconds between samples (HWiNFO/GPU-Z style 1 Hz)
+_STALE_AFTER    = 5.0   # snapshot older than this = bridge considered down
+
+# Plausible ranges per sensor type — readings outside are sensor glitches
+# (e.g. a one-off 6000 W SMU read) and are kept out of min/max/avg.
+SANE_RANGES = {
+    "temperature": (1,     150),
+    "load":        (0,     100),
+    "clock":       (1,   50000),    # GDDR6X effective clocks exceed 10 GHz
+    "fan":         (0,   20000),
+    "control":     (0,     100),
+    "voltage":     (0,      30),
+    "power":       (0,    2000),
+    "current":     (0,     600),
+    "level":       (0,     100),
+}
+
+
+def is_sane(val, stype) -> bool:
+    if not isinstance(val, (int, float)) or val != val:   # None / NaN
+        return False
+    lo, hi = SANE_RANGES.get(str(stype).lower(), (-1e12, 1e12))
+    return lo <= val <= hi
+
+
+def sensor_uid_list(hw_key, sensors):
+    """Stable per-sensor ids for one hardware key.
+
+    Several sensors can share a Name (e.g. 7x "D3D Copy", or "GPU Fan 1" as
+    both Fan and Control), so the id is (hw_key, Type, Name, occurrence).
+    """
+    seen = {}
+    uids = []
+    for s in sensors:
+        base = (hw_key, s.get("Type", ""), s.get("Name", ""))
+        n = seen.get(base, 0)
+        seen[base] = n + 1
+        uids.append(base + (n,))
+    return uids
+
+
 class BridgeManager:
     def __init__(self, port=BRIDGE_PORT):
         self.port = port
         self._bridge_proc = None
         self._bridge_data = {}
         self._lock = threading.Lock()
+        # ── Background sampler state ──────────────────────────────────────────
+        self._sampler_thread = None
+        self._sampler_stop   = threading.Event()
+        self._last_ok        = 0.0      # monotonic time of last good /sensors
+        self._sample_count   = 0
+        self._cached_cpu_temp = None
+        self._cached_mobo     = {}
+        self._cached_timings  = {}
+        # uid -> [min, max, sum, count]; fed from every sample, not just the UI
+        self._stats       = {}
+        self._stats_since = time.time()
         atexit.register(self.stop)
 
     # ── Authenticated HTTP helper ──────────────────────────────────────────────
@@ -127,6 +179,8 @@ class BridgeManager:
             os.path.join(exe_dir, "_internal", "dist", "LHMBridge", "LHMBridge.exe"),
             os.path.join(exe_dir, "LHMBridge", "LHMBridge.exe"),
             os.path.join(get_base_path(), "LHMBridge", "LHMBridge.exe"),
+            # Source checkout: `python main.py` without dev.bat
+            os.path.join(get_base_path(), "dist", "LHMBridge", "LHMBridge.exe"),
         ]:
             if os.path.exists(p):
                 return p
@@ -299,7 +353,116 @@ class BridgeManager:
                 pass
         return True
 
+    # ── Background sampler ────────────────────────────────────────────────────
+    # All bridge HTTP traffic happens here, off the Tk thread, on a fixed 1 Hz
+    # clock. The UI only ever reads the cached results, so a slow or dead
+    # bridge can never freeze the window, and min/max/avg statistics include
+    # every sample (like HWiNFO), not only those taken while a window is open.
+    @property
+    def sampling(self) -> bool:
+        return self._sampler_thread is not None and self._sampler_thread.is_alive()
+
+    def start_sampler(self, interval: float = SAMPLE_INTERVAL):
+        if self.sampling:
+            return
+        self._sampler_stop.clear()
+        self._sampler_thread = threading.Thread(
+            target=self._sampler_loop, args=(interval,), daemon=True,
+            name="BridgeSampler")
+        self._sampler_thread.start()
+
+    def stop_sampler(self):
+        self._sampler_stop.set()
+
+    def _get_json(self, path, timeout=2):
+        r = self._make_request(path, timeout=timeout)
+        return json.loads(r.read())
+
+    def _sampler_loop(self, interval):
+        tick = 0
+        next_t = time.monotonic()
+        while not self._sampler_stop.is_set():
+            try:
+                data = self._get_json("/sensors")
+                if isinstance(data, dict) and data:
+                    with self._lock:
+                        self._bridge_data = data
+                        self._last_ok = time.monotonic()
+                        self._sample_count += 1
+                    self._update_stats(data)
+            except Exception:
+                pass
+
+            try:
+                r = self._make_request("/cpu-temp", timeout=1)
+                val = r.read().decode().strip()
+                self._cached_cpu_temp = float(val) if val != "null" else None
+            except Exception:
+                pass
+
+            try:
+                mobo = self._get_json("/mobo")
+                if isinstance(mobo, dict):
+                    self._cached_mobo = mobo
+            except Exception:
+                pass
+
+            if tick % 10 == 0:   # timings are static — every 10 s is plenty
+                try:
+                    t = self._get_json("/timings", timeout=1)
+                    self._cached_timings = t if isinstance(t, dict) else {}
+                except Exception:
+                    pass
+
+            tick += 1
+            next_t += interval
+            delay = next_t - time.monotonic()
+            if delay < 0:          # fell behind (bridge slow) — resync clock
+                next_t = time.monotonic()
+                delay = 0.05
+            self._sampler_stop.wait(delay)
+
+    def _update_stats(self, data):
+        with self._lock:
+            stats = self._stats
+            for hw_key, sensors in data.items():
+                for uid, s in zip(sensor_uid_list(hw_key, sensors), sensors):
+                    v = s.get("Value")
+                    if not is_sane(v, s.get("Type", "")):
+                        continue
+                    st = stats.get(uid)
+                    if st is None:
+                        stats[uid] = [v, v, v, 1]
+                    else:
+                        if v < st[0]: st[0] = v
+                        if v > st[1]: st[1] = v
+                        st[2] += v
+                        st[3] += 1
+
+    def get_sensor_stats(self):
+        """Return {uid: (min, max, avg, count)} for every sensor seen."""
+        with self._lock:
+            return {uid: (st[0], st[1], st[2] / st[3], st[3])
+                    for uid, st in self._stats.items()}
+
+    def reset_stats(self):
+        with self._lock:
+            self._stats = {}
+            self._stats_since = time.time()
+
+    @property
+    def stats_since(self) -> float:
+        return self._stats_since
+
+    @property
+    def sample_count(self) -> int:
+        return self._sample_count
+
+    def is_fresh(self) -> bool:
+        return (time.monotonic() - self._last_ok) < _STALE_AFTER
+
     def stop(self):
+        self.stop_sampler()
         if self._bridge_proc:
             try:
                 self._bridge_proc.terminate()
@@ -317,6 +480,13 @@ class BridgeManager:
             return False
 
     def fetch(self):
+        """True if fresh sensor data is available.
+
+        With the background sampler running this never blocks — it just
+        reports whether the cached snapshot is recent.
+        """
+        if self.sampling:
+            return bool(self._bridge_data) and self.is_fresh()
         return self._fetch_once()
 
     def get_data_snapshot(self):
@@ -400,14 +570,18 @@ class BridgeManager:
         return None
 
     def get_cpu_temp(self):
-        """Fetch CPU temp from LHMBridge /cpu-temp endpoint."""
-        try:
-            r = self._make_request("/cpu-temp", timeout=1)
-            val = r.read().decode().strip()
-            if val != "null":
-                return float(val)
-        except Exception:
-            pass
+        """CPU temp — cached by the sampler, or fetched from /cpu-temp."""
+        if self.sampling:
+            if self._cached_cpu_temp is not None:
+                return self._cached_cpu_temp
+        else:
+            try:
+                r = self._make_request("/cpu-temp", timeout=1)
+                val = r.read().decode().strip()
+                if val != "null":
+                    return float(val)
+            except Exception:
+                pass
         for key, sensors in self.get_data_snapshot().items():
             if "cpu" not in key.lower():
                 continue
@@ -423,6 +597,9 @@ class BridgeManager:
 
     def get_memory_timings(self):
         """Fetch real AMD memory timings from LHMBridge /timings endpoint."""
+        if self.sampling:
+            t = self._cached_timings
+            return t if isinstance(t, dict) and t else {}
         try:
             r = self._make_request("/timings", timeout=1)
             data = json.loads(r.read())
@@ -481,6 +658,8 @@ class BridgeManager:
 
     def get_mobo_sensors(self):
         """Fetch motherboard SuperIO sensors from LHMBridge /mobo endpoint."""
+        if self.sampling:
+            return self._cached_mobo if isinstance(self._cached_mobo, dict) else {}
         try:
             r = self._make_request("/mobo", timeout=2)
             data = json.loads(r.read())
